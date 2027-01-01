@@ -7,7 +7,7 @@ const STORE = (() => {
   const get = (k, s = localStorage) => { try { return JSON.parse(s.getItem(P + k)); } catch { return null; } };
   const put = (k, v, s = localStorage) => { try { v == null ? s.removeItem(P + k) : s.setItem(P + k, JSON.stringify(v)); } catch { throw { code: 'quota_exceeded' }; } };
   const blank = () => ({ entries: {}, cats: {}, out: { e: {}, c: {} }, sheetId: '', last: 0 });
-  let who = get(':who'), tok = get(':token'), D, subs = [], watchers = [], tick = Date.now(), busy = null, state = '', timer, checked = false, catName = () => '', findCat = () => null;
+  let who = get(':who'), tok = get(':token'), D, subs = [], watchers = [], tick = Date.now(), busy = null, state = '', detail = '', timer, checked = false, catName = () => '', findCat = () => null;
   const slot = () => ':book:' + (who ? who.sub : 'device');
   const load = () => { D = { ...blank(), ...get(slot()) }; };
   load();
@@ -36,11 +36,11 @@ const STORE = (() => {
   // ---- Google sign-in (full-page redirect, so it also works from a phone's home screen)
   const here = () => location.origin + location.pathname.replace(/index\.html$/, '');
   const rand = () => [...crypto.getRandomValues(new Uint8Array(16))].map(x => x.toString(16).padStart(2, '0')).join('');
-  function go(quiet) {
+  function go(quiet, again) { // again: show the account list and the permission boxes afresh
     const s = rand(); put(':state', s, sessionStorage); put(':tried', Date.now(), sessionStorage);
     const q = { client_id: GOOGLE_CLIENT_ID, redirect_uri: here(), response_type: 'token', scope: SCOPE, state: s, include_granted_scopes: 'true' };
-    if (quiet) q.prompt = 'none'; else if (!who) q.prompt = 'select_account';
-    if (who) q.login_hint = who.email;
+    if (quiet) q.prompt = 'none'; else if (again) q.prompt = 'consent select_account'; else if (!who) q.prompt = 'select_account';
+    if (who && !again) q.login_hint = who.email;
     location.assign('https://accounts.google.com/o/oauth2/v2/auth?' + new URLSearchParams(q));
   }
   const live = () => !!tok && tok.until > Date.now() + 60000;
@@ -48,7 +48,13 @@ const STORE = (() => {
     let r;
     try { r = await fetch(url, { ...opt, headers: { Authorization: 'Bearer ' + tok.t, ...(opt.body ? { 'Content-Type': 'application/json' } : {}) } }); } catch { throw { code: 'network' }; }
     if (r.status === 401) { tok = null; put(':token', null); throw { code: 'signin' }; }
-    if (!r.ok) throw { code: r.status === 404 ? 'gone' : r.status === 429 ? 'busy' : r.status === 403 ? 'denied' : 'google' };
+    if (r.status === 403) { // say why, as Google does
+      const e = (await r.json().catch(() => ({}))).error || {}, t = JSON.stringify(e);
+      detail = String(e.message || '').slice(0, 160);
+      if (/SCOPE_INSUFFICIENT|insufficientPermissions|insufficient authentication/i.test(t)) { tok = null; put(':token', null); throw { code: 'noscope' }; }
+      throw { code: /rateLimit|quotaExceeded\b.*per minute|RATE_LIMIT/i.test(t) ? 'busy' : /storageQuota/i.test(t) ? 'full' : /domainPolicy|admin|ACCESS_RESTRICTED/i.test(t) ? 'admin' : url.startsWith(V('')) ? 'gone' : 'denied' };
+    }
+    if (!r.ok) throw { code: r.status === 404 ? 'gone' : r.status === 429 ? 'busy' : 'google' };
     return r.json();
   }
   async function arrive() { // back from Google
@@ -72,7 +78,7 @@ const STORE = (() => {
   const post = (u, b, method = 'POST') => api_(u, { method, body: JSON.stringify(b) });
   async function sheet() {
     if (checked && D.sheetId) return D.sheetId;
-    const q = encodeURIComponent("appProperties has { key='moneybook' and value='1' } and trashed=false");
+    const q = encodeURIComponent("appProperties has { key='moneybook' and value='1' } and 'me' in owners and trashed=false");
     const f = (await api_(`https://www.googleapis.com/drive/v3/files?q=${q}&orderBy=createdTime&fields=files(id)`)).files || [];
     const id = f[0]?.id || (await post('https://www.googleapis.com/drive/v3/files?fields=id', { name: 'My money book', mimeType: 'application/vnd.google-apps.spreadsheet', appProperties: { moneybook: '1' } })).id;
     const tabs = (await api_(V(id) + '?fields=sheets.properties(sheetId,title)')).sheets.map(s => s.properties), has = t => tabs.some(s => s.title === t), req = [], head = [];
@@ -88,7 +94,7 @@ const STORE = (() => {
     if (busy) return busy.then(() => pending() && !state ? sync() : undefined);
     busy = run().finally(() => { busy = null; note(); }); note(); return busy;
   }
-  async function run() {
+  async function run(retry) {
     const mine = who.sub;
     try {
       const id = await sheet(), got = (await api_(V(id) + '/values:batchGet?ranges=Entries!A2:K&ranges=Categories!A2:B&valueRenderOption=UNFORMATTED_VALUE')).valueRanges;
@@ -115,7 +121,7 @@ const STORE = (() => {
       [...rows, ...add].forEach(r => { const date = day(r[0] ?? ''), amount = Number(r[3]); if (r[6] === 'Deleted' || !(amount > 0) || !/^\d{4}-\d\d-\d\d$/.test(date)) return; const kind = String(r[1]).toLowerCase() === 'income' ? 'in' : 'out'; ents[r[9]] = { kind, date, amount, mode: String(r[4] || 'Cash'), note: String(r[5] ?? ''), at: Number(r[10]) || 0, cat: findCat(String(r[2] ?? ''), kind, String(r[8] ?? ''), cats) }; });
       for (const x in d.out.e) if (d.entries[x]) ents[x] = d.entries[x]; else delete ents[x];
       d.cats = cats; d.entries = ents; d.last = Date.now(); state = ''; keep(d); fire();
-    } catch (x) { if (x.code === 'gone') checked = false; state = x.code || 'google'; }
+    } catch (x) { if (x.code === 'gone') { checked = false; if (!retry) return run(true); } state = x.code || 'google'; }
   }
 
   addEventListener('online', () => sync());
@@ -134,9 +140,9 @@ const STORE = (() => {
       if (who && !live() && !state && GOOGLE_CLIENT_ID && navigator.onLine && !t) { go(true); return false; } // renew quietly, once per visit
       fire(); sync(); return true;
     },
-    sync, signIn: () => go(false), ready: () => !!GOOGLE_CLIENT_ID,
+    sync, signIn: () => go(false, ['noscope', 'denied', 'admin', 'refused'].includes(state)), ready: () => !!GOOGLE_CLIENT_ID,
     watch(f) { watchers.push(f); f(api.info()); },
-    info: () => ({ email: who?.email || '', signed: !!who, pending: pending(), busy: !!busy, state, last: D.last, sheet: D.sheetId && who ? 'https://docs.google.com/spreadsheets/d/' + encodeURIComponent(D.sheetId) + '/edit' : '' }),
+    info: () => ({ email: who?.email || '', signed: !!who, pending: pending(), busy: !!busy, state, detail, last: D.last, sheet: D.sheetId && who ? 'https://docs.google.com/spreadsheets/d/' + encodeURIComponent(D.sheetId) + '/edit' : '' }),
     async signOut() { // leaves nothing of theirs on this device
       if (pending()) { await sync(); if (pending()) throw { code: 'pending' }; }
       put(slot(), null); put(':who', null); put(':token', null); who = tok = null; checked = false; state = ''; load();
